@@ -1,0 +1,104 @@
+From 48f74819d57bbc98ee0bdf4abb474fa7cfb553bc Mon Sep 17 00:00:00 2001
+From: ci <ci@example.invalid>
+Date: Fri, 23 Oct 2026 10:01:41 +0000
+Subject: [PATCH 1/3] c_engine: GLib < 2.68 g_memdup2 shim
+
+---
+ build.rs                      |  1 +
+ c_engine/assist_window.c      |  3 ++-
+ c_engine/glib_compat.h        | 22 ++++++++++++++++++++++
+ c_engine/portal_clipboard.inc |  3 ++-
+ c_engine/portal_engine.c      |  1 +
+ 5 files changed, 28 insertions(+), 2 deletions(-)
+ create mode 100644 c_engine/glib_compat.h
+
+diff --git a/build.rs b/build.rs
+index ff75a45..9aabc32 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,4 +1,5 @@
+ fn main() {
++    println!("cargo:rerun-if-changed=c_engine/glib_compat.h");
+     println!("cargo:rerun-if-changed=c_engine/portal_clipboard.inc");
+     println!("cargo:rerun-if-changed=c_engine/x11_engine.c");
+     println!("cargo:rerun-if-changed=c_engine/nvenc_engine.c");
+diff --git a/c_engine/assist_window.c b/c_engine/assist_window.c
+index e38072c..a27c46d 100644
+--- a/c_engine/assist_window.c
++++ b/c_engine/assist_window.c
+@@ -3,6 +3,7 @@
+ // NetEase assets. GTK runs on its own thread; Rust pushes state through g_idle_add and polls the
+ // user's commands. The code is only drawn in this local window and copied on explicit request.
+ #include <gtk/gtk.h>
++#include "glib_compat.h"
+ #include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
+@@ -659,7 +660,7 @@ static gboolean apply_qr(gpointer data) {
+ void uu_login_ui_set_qr(const unsigned char *rgba, int edge) {
+     if (!ui_started || init_state != 1 || atomic_load(&closed) || edge <= 0) return;
+     QrUpdate *u = g_new(QrUpdate, 1);
+-    u->rgba = g_memdup2(rgba, (gsize)edge * edge * 4); u->edge = edge;
++    u->rgba = uu_g_memdup2(rgba, (gsize)edge * edge * 4); u->edge = edge;
+     g_idle_add(apply_qr, u);
+ }
+ static gboolean apply_login_status(gpointer data) {
+diff --git a/c_engine/glib_compat.h b/c_engine/glib_compat.h
+new file mode 100644
+index 0000000..b5aa95d
+--- /dev/null
++++ b/c_engine/glib_compat.h
+@@ -0,0 +1,22 @@
++/*
++ * GLib compatibility helpers for deepin v20 / Debian 10 (GLib 2.58).
++ *
++ * g_memdup2() was added in GLib 2.68. Debian 10 ships GLib 2.58, so the
++ * calls used by the GTK login window and the portal clipboard would fail to
++ * link there. Keep the call sites on g_memdup2()/uu_g_memdup2() so newer
++ * distributions use the hardened GLib implementation.
++ */
++#ifndef UU_GLIB_COMPAT_H
++#define UU_GLIB_COMPAT_H
++
++#include <glib.h>
++
++#if GLIB_CHECK_VERSION(2, 68, 0)
++#define uu_g_memdup2 g_memdup2
++#else
++static inline gpointer uu_g_memdup2(gconstpointer mem, gsize byte_size) {
++    return g_memdup(mem, (guint)byte_size);
++}
++#endif
++
++#endif /* UU_GLIB_COMPAT_H */
+diff --git a/c_engine/portal_clipboard.inc b/c_engine/portal_clipboard.inc
+index 4b2b852..405e72c 100644
+--- a/c_engine/portal_clipboard.inc
++++ b/c_engine/portal_clipboard.inc
+@@ -1,4 +1,5 @@
+ /* Included after uu_portal definition. One Clipboard permission shares RemoteDesktop. */
++#include "glib_compat.h"
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <errno.h>
+@@ -81,7 +82,7 @@ static void selection_transfer(GDBusConnection *bus,const gchar *sender,const gc
+     uint8_t *copy=NULL; size_t length=0;
+     pthread_mutex_lock(&p->lock);
+     if (text_mime(mime) && p->clipboard_text) {
+-        length=p->clipboard_length; copy=g_memdup2(p->clipboard_text,length+1);
++        length=p->clipboard_length; copy=uu_g_memdup2(p->clipboard_text,length+1);
+     }
+     pthread_mutex_unlock(&p->lock);
+     int success=0;
+diff --git a/c_engine/portal_engine.c b/c_engine/portal_engine.c
+index 7e46053..97da2cd 100644
+--- a/c_engine/portal_engine.c
++++ b/c_engine/portal_engine.c
+@@ -2,6 +2,7 @@
+ #include "portal_engine.h"
+ #include <gio/gio.h>
+ #include <gio/gunixfdlist.h>
++#include "glib_compat.h"
+ #include <libei.h>
+ #include <poll.h>
+ #include <pipewire/pipewire.h>

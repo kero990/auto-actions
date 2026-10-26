@@ -1,0 +1,310 @@
+name: UU Remote Linux build (deepin v20)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "上游版本或 tag（如 0.2.28 / v0.2.28，留空使用最新 release）"
+        required: false
+        default: ""
+      rev:
+        description: "deepin 包版本尾号（默认 1，重建或补丁更新时递增）"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  PKG_NAME: com.vallierdev.uuremote
+  UPSTREAM: VallierDev/uu-remote-linux
+  RUST_VERSION: "1.97.1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Resolve the upstream release to build. The deb version carries the
+  # +deepin20.N suffix so a rebuild is always newer than the upstream package
+  # and never competes with the upstream release's own deb.
+  # --------------------------------------------------------------------------
+  resolve-version:
+    name: Resolve upstream version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      deb_version: ${{ steps.resolve.outputs.deb_version }}
+    steps:
+      - name: Resolve version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REV: ${{ inputs.rev }}
+        run: |
+          set -euo pipefail
+          REF="${INPUT_VERSION:-}"
+          if [ -z "$REF" ]; then
+            REF="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM}/releases/latest" \
+              | python3 -c 'import sys,json; sys.stdout.write(json.load(sys.stdin).get("tag_name", ""))' || true)"
+          fi
+          if [ -z "$REF" ]; then
+            # API rate limit / no release: fall back to the newest v* tag.
+            REF="$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" 'v*' \
+              | awk '{print $2}' | sed 's#refs/tags/##' | sort -V | tail -n1)"
+          fi
+          [ -n "$REF" ] || { echo "::error::could not resolve an upstream version" >&2; exit 1; }
+
+          VERSION="${REF#v}"
+          TAG="v${VERSION}"
+          REV="${INPUT_REV:-1}"
+          DEB_VERSION="$(printf '%s' "$VERSION" | sed 's/-/~/g')+deepin20.${REV}"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "deb_version=${DEB_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Upstream: ${TAG} -> deb ${DEB_VERSION}"
+
+  # --------------------------------------------------------------------------
+  # Build in Debian 10 (buster, glibc 2.28) so the binaries run on deepin v20.
+  # Upstream builds on a newer distribution; UOS/deepin V20 cannot load those
+  # GLIBC_2.3x symbols. The three patches under assets/ carry the compatibility
+  # fixes and are skipped automatically once upstream includes them.
+  # --------------------------------------------------------------------------
+  build:
+    name: Build deb (${{ matrix.dearch }})
+    needs: resolve-version
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: python:3.11-buster
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dearch: amd64
+            runner: ubuntu-latest
+          - dearch: arm64
+            runner: ubuntu-22.04-arm
+    env:
+      VERSION: ${{ needs.resolve-version.outputs.version }}
+      TAG: ${{ needs.resolve-version.outputs.tag }}
+      DEB_VERSION: ${{ needs.resolve-version.outputs.deb_version }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fix buster sources
+        run: |
+          set -euo pipefail
+          # Debian 10 is archived: main + security live on archive.debian.org.
+          # buster-updates is no longer served and only adds noise.
+          sed -i \
+            -e 's|deb.debian.org|archive.debian.org|g' \
+            -e 's|security.debian.org|archive.debian.org|g' \
+            -e '/buster-updates/d' \
+            /etc/apt/sources.list
+          echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99-archive-no-valid-until
+          cat /etc/apt/sources.list
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config binutils file dpkg-dev \
+            curl wget git ca-certificates jq \
+            libx11-dev libxext-dev libxtst-dev libxfixes-dev \
+            libgtk-3-dev libglib2.0-dev \
+            libwayland-dev libwayland-bin libxkbcommon-dev \
+            libsdl2-dev
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - name: Fetch upstream and apply deepin v20 patches
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          rm -rf "$WORK/src"
+          # Full history: git apply --3way needs the pre-image blobs when a
+          # patch drifts slightly from the tag it was generated against.
+          git clone --quiet "https://github.com/${UPSTREAM}.git" "$WORK/src"
+          git -C "$WORK/src" checkout --quiet --detach "refs/tags/${TAG}"
+          git -C "$WORK/src" log -1 --format='source: %h %s'
+
+          for patch in "$WORK/assets/$PKG_NAME"/patches/*.patch; do
+            name="$(basename "$patch")"
+            if git -C "$WORK/src" apply --check --reverse "$patch" >/dev/null 2>&1; then
+              echo "already applied, skipping: $name"
+              continue
+            fi
+            if ! git -C "$WORK/src" apply --3way "$patch"; then
+              echo "::error file=assets/$PKG_NAME/patches/$name::补丁无法应用到 ${TAG}；上游改动了相关文件，请 rebase 该补丁。"
+              exit 1
+            fi
+            echo "applied: $name"
+          done
+
+      - name: Build host and viewer
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # (1) host + the runtime-loaded Wayland engine. The portal engine is
+          # skipped on buster because libpipewire/libei >= 1.1 are unavailable:
+          # that warning is expected and libuu-portal.so must not exist.
+          cargo build --release --locked \
+            --features wayland,portal,engine-plugins --bin uuremote-server
+          # (2) viewer; viewer-sdl uses libsdl2 2.0.9 plus the weak
+          # SDL_Metal_DestroyView shim from the patch series.
+          cargo build --release --locked \
+            --features native-viewer,viewer-sdl --bin uuremote-viewer
+          ls -lh target/release/uuremote-server \
+                 target/release/uuremote-viewer \
+                 target/release/libuu-wayland.so
+
+      - name: Verify glibc 2.28 / engine plugins
+        working-directory: src
+        run: |
+          set -euo pipefail
+          for f in uuremote-server uuremote-viewer libuu-wayland.so; do
+            bin="target/release/$f"
+            [ -f "$bin" ] || { echo "::error::$f was not produced"; exit 1; }
+            v="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1 || true)"
+            [ -n "$v" ] || { echo "::error::could not read GLIBC symbols from $f"; exit 1; }
+            if ! dpkg --compare-versions "$v" le 2.28; then
+              echo "::error::$f requires GLIBC_$v (deepin v20 only has 2.28)"
+              exit 1
+            fi
+            echo "$f: max GLIBC_$v"
+          done
+
+          # GTK itself links libwayland-client/libxkbcommon, so only the portal
+          # libraries prove the engine was linked in instead of loaded as a plugin.
+          if readelf -d target/release/uuremote-server | grep NEEDED | grep -Eq 'libei|libpipewire'; then
+            echo "::error::uuremote-server links an engine library; engine-plugins is broken"
+            exit 1
+          fi
+          # A server built with engine-plugins must not contain the Wayland
+          # engine's own symbols; they belong to libuu-wayland.so.
+          if nm target/release/uuremote-server 2>/dev/null | grep -qE ' T uu_wl_type_utf8$'; then
+            echo "::error::Wayland engine was linked into uuremote-server; engine-plugins is broken"
+            exit 1
+          fi
+
+          test -f target/release/libuu-wayland.so
+          test ! -f target/release/libuu-portal.so || {
+            echo "::error::libuu-portal.so unexpectedly built on buster"; exit 1;
+          }
+
+          ./target/release/uuremote-server --help >/dev/null
+          ./target/release/uuremote-viewer --help >/dev/null
+
+      - name: Package deepin deb
+        id: package
+        env:
+          DEB_ARCH: ${{ matrix.dearch }}
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          SRC="$WORK/src"
+          PKG_ROOT="$WORK/pkg"
+          OUT_DIR="$WORK/out"
+          APP_DIR="/opt/apps/$PKG_NAME"
+          APP="$PKG_ROOT$APP_DIR"
+
+          rm -rf "$PKG_ROOT" "$WORK/deps"
+          mkdir -p "$OUT_DIR" \
+                   "$APP/files/doc" \
+                   "$APP/entries/applications" \
+                   "$APP/entries/icons/hicolor/scalable/apps" \
+                   "$PKG_ROOT/DEBIAN"
+
+          # Binaries and the runtime-loaded Wayland engine live together under
+          # /opt/apps/<id>/files; uuremote-server finds the .so in its own dir.
+          install -Dm755 "$SRC/target/release/uuremote-server" "$APP/files/uuremote-server"
+          install -Dm755 "$SRC/target/release/uuremote-viewer" "$APP/files/uuremote-viewer"
+          install -Dm644 "$SRC/target/release/libuu-wayland.so" "$APP/files/libuu-wayland.so"
+          install -Dm644 "$SRC/contrib/desktop/uu-remote-linux.svg" \
+            "$APP/entries/icons/hicolor/scalable/apps/$PKG_NAME.svg"
+
+          install -m644 "$WORK/assets/$PKG_NAME/$PKG_NAME.desktop" \
+            "$APP/entries/applications/$PKG_NAME.desktop"
+          install -m644 "$WORK/assets/$PKG_NAME/$PKG_NAME-viewer.desktop" \
+            "$APP/entries/applications/$PKG_NAME-viewer.desktop"
+
+          # Everything except DEBIAN/control stays under /opt/apps/<appid>.
+          install -Dm644 "$SRC/LICENSE" "$APP/files/doc/copyright"
+          printf '%s\n' 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+            > "$APP/files/doc/60-uu-remote-linux-uinput.rules"
+          chmod 644 "$APP/files/doc/60-uu-remote-linux-uinput.rules"
+
+          cp "$WORK/assets/$PKG_NAME/info" "$APP/info"
+          cp "$WORK/assets/$PKG_NAME/control" "$PKG_ROOT/DEBIAN/control"
+
+          # Dependencies come from the binaries and the buster shlibs, so
+          # libc6 is recorded as (>= 2.28) rather than a newer distribution's.
+          DEPS_DIR="$WORK/deps"
+          mkdir -p "$DEPS_DIR/debian"
+          printf 'Source: uu-remote-linux\n\nPackage: uu-remote-linux\nArchitecture: any\n' \
+            > "$DEPS_DIR/debian/control"
+          SHLIBS="$(cd "$DEPS_DIR" && LC_ALL=C dpkg-shlibdeps -O --ignore-missing-info \
+            "$APP/files/uuremote-server" "$APP/files/uuremote-viewer" 2>/dev/null \
+            | sed -n 's/^shlibs:Depends=//p')"
+          [ -n "$SHLIBS" ] || { echo "::error::dpkg-shlibdeps produced no dependencies"; exit 1; }
+          DEPENDS="$SHLIBS, ffmpeg"
+
+          INSTALLED_SIZE="$(du -sk "$APP" | cut -f1)"
+          sed -i "s#VVVV#$DEB_VERSION#g;s#AAAA#$DEB_ARCH#g;s#SSSS#$INSTALLED_SIZE#g;s#DDDD#$DEPENDS#g" \
+            "$PKG_ROOT/DEBIAN/control"
+          sed -i "s#VVVV#$DEB_VERSION#g;s#AAAA#$DEB_ARCH#g" "$APP/info"
+
+          # The deepin info file is JSON: validate it before building the deb.
+          python3 -m json.tool "$APP/info" >/dev/null
+          grep -q "\"appid\": \"$PKG_NAME\"" "$APP/info"
+          grep -q "\"arch\": \\[\"$DEB_ARCH\"\\]" "$APP/info"
+          grep -q "^Version: $DEB_VERSION$" "$PKG_ROOT/DEBIAN/control"
+
+          find "$PKG_ROOT" -type d -exec chmod 755 {} \;
+          chmod 644 "$PKG_ROOT/DEBIAN/control" "$APP/info" \
+            "$APP/entries/applications/$PKG_NAME.desktop" \
+            "$APP/entries/applications/$PKG_NAME-viewer.desktop" \
+            "$APP/entries/icons/hicolor/scalable/apps/$PKG_NAME.svg"
+
+          FILENAME="${PKG_NAME}_${DEB_VERSION}_${DEB_ARCH}.deb"
+          dpkg-deb --root-owner-group -Zxz -b "$PKG_ROOT" "$OUT_DIR/$FILENAME"
+
+          echo "== control =="
+          dpkg-deb -I "$OUT_DIR/$FILENAME" | sed -n '1,20p'
+          echo "== contents =="
+          dpkg-deb -c "$OUT_DIR/$FILENAME"
+          # Validate the info file from inside the finished package as well.
+          dpkg-deb --fsys-tarfile "$OUT_DIR/$FILENAME" \
+            | tar -xO "./opt/apps/$PKG_NAME/info" | python3 -m json.tool >/dev/null
+
+          echo "filename=$FILENAME" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR/"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uuremote-${{ matrix.dearch }}
+          path: out/*.deb
+          if-no-files-found: error
+
+      - name: Upload to WebDAV
+        uses: bxb100/action-upload-webdav@v1
+        with:
+          webdav_address: https://webdav.pcloud.com
+          webdav_username: ${{secrets.WEBDAV_USERNAME}}
+          webdav_password: ${{secrets.WEBDAV_PASSWORD}}
+          webdav_upload_path: "/github"
+          files: "out/*.deb"

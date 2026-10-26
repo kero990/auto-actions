@@ -1,0 +1,50 @@
+From e14b6e270d06f7992b80c478920f36012abc47ab Mon Sep 17 00:00:00 2001
+From: ci <ci@example.invalid>
+Date: Fri, 23 Oct 2026 10:02:05 +0000
+Subject: [PATCH] viewer: SDL < 2.0.12 SDL_Metal_DestroyView shim
+
+---
+ build.rs              | 13 +++++++++++++
+ c_engine/sdl_compat.c |  9 +++++++++
+ 2 files changed, 22 insertions(+)
+ create mode 100644 c_engine/sdl_compat.c
+
+diff --git a/build.rs b/build.rs
+index c675108..96b170e 100644
+--- a/build.rs
++++ b/build.rs
+@@ -71,6 +71,19 @@ fn main() {
+             }
+             None => println!("cargo:warning=gtk+-3.0 not found: building without the login window"),
+         }
++        if std::env::var_os("CARGO_FEATURE_VIEWER_SDL").is_some() {
++            // SDL < 2.0.12 lacks SDL_Metal_DestroyView, but sdl2 0.37 references it
++            // unconditionally. Compile a weak no-op and append the object after the
++            // native libraries so the final link always sees it.
++            println!("cargo:rerun-if-changed=c_engine/sdl_compat.c");
++            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
++            let object = out.join("sdl_compat.o");
++            let status = cc::Build::new().get_compiler().to_command()
++                .args(["-c", "-fPIC", "c_engine/sdl_compat.c", "-o"]).arg(&object).status()
++                .expect("C compiler for the SDL compatibility shim");
++            assert!(status.success(), "building the SDL compatibility shim failed");
++            println!("cargo:rustc-link-arg={}", object.display());
++        }
+         let plugins = std::env::var_os("CARGO_FEATURE_ENGINE_PLUGINS").is_some();
+         if plugins && std::env::var_os("CARGO_FEATURE_PORTAL").is_some() {
+             // Runtime-loaded libuu-portal.so; skipped (with a warning) where libei >= 1.1 is unavailable.
+diff --git a/c_engine/sdl_compat.c b/c_engine/sdl_compat.c
+new file mode 100644
+index 0000000..13bb056
+--- /dev/null
++++ b/c_engine/sdl_compat.c
+@@ -0,0 +1,9 @@
++/*
++ * Debian 10 ships SDL 2.0.9, which predates SDL_Metal_DestroyView() (2.0.12).
++ * sdl2 0.37 still emits a reference to it from WindowContext::drop on every
++ * platform, so the viewer would fail to link in a deepin v20 build. Provide a
++ * weak no-op; on toolchains where SDL exports the real symbol it is unused.
++ */
++__attribute__((weak)) void SDL_Metal_DestroyView(void *view) {
++    (void)view;
++}

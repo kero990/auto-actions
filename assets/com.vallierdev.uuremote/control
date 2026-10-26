@@ -1,0 +1,16 @@
+Package: com.vallierdev.uuremote
+Version: VVVV
+Architecture: AAAA
+Installed-Size: SSSS
+Depends: DDDD
+Recommends: libwayland-client0, libxkbcommon0
+Suggests: libpipewire-0.3-0, libei1, wl-clipboard
+Section: net
+Priority: optional
+Maintainer: kero990 <kero990@qq.com>
+Homepage: https://github.com/VallierDev/uu-remote-linux
+Description: 非官方 UU 远程 Linux 主机 (deepin 重编译)
+ 让网易 UU 远程官方客户端控制本机 Linux 桌面，支持 X11、wlroots
+ (Hyprland/Sway/niri) 以及 GNOME/KDE Wayland，并附带实验性控制端。
+ 本包在 Debian 10 (glibc 2.28) 容器内从源码编译，可运行于 UOS/Deepin
+ V20 及更新系统；程序安装在 /opt/apps/com.vallierdev.uuremote 下。

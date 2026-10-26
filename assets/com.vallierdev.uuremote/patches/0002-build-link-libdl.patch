@@ -1,0 +1,22 @@
+From 77f12acc9c920c51ce92841403d85a1e24b63458 Mon Sep 17 00:00:00 2001
+From: ci <ci@example.invalid>
+Date: Fri, 23 Oct 2026 10:01:47 +0000
+Subject: [PATCH 2/3] build: link libdl for glibc < 2.34
+
+---
+ build.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/build.rs b/build.rs
+index 9aabc32..c675108 100644
+--- a/build.rs
++++ b/build.rs
+@@ -148,7 +148,7 @@ fn shared_engine(name: &str, sources: &[&str], includes: &[&std::path::Path], cf
+     let mut command = cc::Build::new().pic(true).opt_level(2).get_compiler().to_command();
+     command.args(["-shared", "-fPIC", "-Wno-unused-parameter", "-Wl,-z,defs"]).arg(format!("-Wl,-soname,{name}")).arg("-o").arg(&library);
+     for include in includes { command.arg("-I").arg(include); }
+-    command.args(cflags.split_whitespace()).args(sources).args(libs.split_whitespace()).arg("-lpthread");
++    command.args(cflags.split_whitespace()).args(sources).args(libs.split_whitespace()).arg("-lpthread").arg("-ldl");
+     let status = command.status().expect("C compiler for the engine plugin");
+     assert!(status.success(), "building {name} failed");
+     // OUT_DIR = target/<profile>/build/<package>-<hash>/out
