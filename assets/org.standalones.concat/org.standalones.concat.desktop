@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Concat
+Name[zh_CN]=Concat 视频编辑器
+GenericName=Video editor
+GenericName[zh_CN]=视频编辑器
+Comment=视频编辑器：时间线剪辑、字幕与语音转写
+Comment[en]=Video editor with a timeline, subtitles and speech-to-text
+Exec=/opt/apps/org.standalones.concat/files/concat %U
+Icon=org.standalones.concat
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=video;editor;cut;subtitle;视频;剪辑;字幕;
+StartupNotify=true
+StartupWMClass=concat

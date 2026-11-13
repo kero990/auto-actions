@@ -1,0 +1,263 @@
+diff --git a/src/scripts/debian10-build-env.sh b/src/scripts/debian10-build-env.sh
+new file mode 100644
+index 00000000..079ae39a
+--- /dev/null
++++ b/src/scripts/debian10-build-env.sh
+@@ -0,0 +1,111 @@
++#!/usr/bin/env bash
++# Sourceable environment for building the workspace itself on the Debian 10
++# (buster, glibc 2.28, libstdc++ 8.3) build host, whose artifacts must load on
++# glibc 2.28 systems.
++#
++#     source scripts/debian10-build-env.sh
++#     cargo build --profile app -p concat
++#
++# Every path lives on the machine, like the FFmpeg tree in .cargo's comment:
++# nothing here is repository configuration, so the script asserts on what it
++# depends on and leaves GCC's own buster directories untouched. The two
++# prebuilt trees are the exception worth naming: a caller that has fetched
++# its own exports FFMPEG_DIR and ORT_LIB_LOCATION before sourcing, and the
++# assertion then runs against those. The link flags are always appended to
++# whatever RUSTFLAGS already holds, for the same reason.
++#
++# Three facts the recipe rests on, each found the hard way (see the PR this
++# script's messages reference):
++#
++#   - ggml's aarch64 intrinsics (vld1q_s8_x4 and friends, the iq1_s/iq4 dot
++#     kernels) need a compiler newer than buster's GCC 8.3, which turns each
++#     of them into plain int. clang compiles them; so every C++ tree built
++#     here goes through clang against the system's own GCC 8 headers, keeping
++#     the symbols it emits inside libstdc++ 8's ABI, where linking them needs
++#     no libstdc++ newer than the one that ships in the bundle. whisper's
++#     build script links libstdc++fs itself when the compiler's stdlib is
++#     pre-GCC-9 (GCC 8 keeps std::filesystem out of libstdc++.so), so nothing
++#     else is asked of CFLAGS.
++#
++#   - The rust-skia prebuilt binaries for aarch64 are built against a far
++#     newer libstdc++ (std::_Sp_make_shared_tag::_S_eq is what rustc last
++#     squints at with 8.3; everything else in its headers already resolves
++#     from the system's) and a newer freetype (FT_Palette_* and
++#     FT_Get_Color_Glyph_Layer came with freetype 2.10; buster ships 2.9.1).
++#     The skia tree in the cargo registry is not a git checkout and building
++#     Skia from source needs git >= 2.31, so the link bridges the gap instead:
++#     both answers ride into the final link as absolute paths. Order is why
++#     they cannot ride as -L directories: rustc appends RUSTFLAGS link
++#     args after every -l and after every build script's -L, so
++#     /usr/lib/aarch64-linux-gnu (whose libstdc++.so.6 is 0.25 and whose
++#     libfreetype lacks the palette entry points) has already claimed each
++#     -l by then, and a later -L only helps names no earlier directory
++#     carries (-lavutil, not -lstdc++). Absolute inputs skip the search
++#     entirely, and an archive's members are pulled only where a reference
++#     is still undefined.
++#
++#     The libstdc++ answer is one function, not a library:
++#     scripts/skia-libstdcxx-shim.cpp, compiled by
++#     scripts/debian10-build-skia-shim.sh. Nothing that could supply
++#     std::_Sp_make_shared_tag::_S_eq dynamically will do: every libstdc++
++#     that has it is GCC 9 or newer and the symbol carries GLIBCXX_3.4.26,
++#     while deepin v20 ships 3.4.25, so linking it would leave a program
++#     that cannot start there. The freetype answer is the archive built by
++#     scripts/debian10-build-freetype.sh, for the three palette entry points
++#     buster's 2.9.1 never had. Whatever these two pull is static in the
++#     binary, so nothing new ships beside it and nothing new loads at run
++#     time.
++#
++#   - The ONNX Runtime dylib the app links dynamically (ort load-dynamic's
++#     sibling: linked, loaded like FFmpeg) is Microsoft's official prebuilt
++#     for linux-aarch64, unpacked to /opt/otherlib/onnxruntime; ort-sys points
++#     at it with ORT_LIB_LOCATION. Verify its glibc baseline before adopting a
++#     new version:
++#       objdump -T libonnxruntime.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
++#
++set -euo pipefail
++
++die() { echo "debian10-build-env.sh: $*" >&2; exit 1; }
++
++# The compilers. clang from PATH (installed on the host); its -std headers
++# fall through to the system GCC 8's, which is the point.
++command -v clang >/dev/null   || die "clang not on PATH"
++command -v clang++ >/dev/null || die "clang++ not on PATH"
++export CC=clang
++export CXX=clang++
++
++# The two gaps between rust-skia's prebuilt binaries and Debian 10's own
++# libraries, passed as absolute inputs rather than -L: rustc puts RUSTFLAGS
++# link args dead last, after every -l, so search directories registered there
++# cannot override choices already made from /usr/lib. See above for why the
++# answers are inputs rather than directories.
++#
++# Neither travels with the program: the shim is eight lines compiled on this
++# machine, the freetype archive is built on it too. See the header comment.
++SKIA_SHIM=/opt/otherlib/skia-shim/skia-libstdcxx-shim.o
++[ -f "$SKIA_SHIM" ] || die "skia shim missing at $SKIA_SHIM (see scripts/debian10-build-skia-shim.sh)"
++
++FREETYPE=/opt/otherlib/freetype/lib
++[ -f "$FREETYPE/libfreetype.a" ] || die "libfreetype.a missing at $FREETYPE (see scripts/debian10-build-freetype.sh)"
++
++# Appended, not assigned: a caller that already carries link flags - the CI
++# build, whose binary must find lib/ beside itself - keeps them.
++export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=${SKIA_SHIM} -C link-arg=${FREETYPE}/libfreetype.a"
++
++# The prebuilt trees: FFmpeg for the media path, ONNX Runtime for the masks.
++# This machine keeps them at the fixed paths below; a caller that fetched its
++# own (CI downloads exactly the trees scripts/ci/deps.lock names) exports the
++# same two names first and the check runs against those instead.
++FFMPEG="${FFMPEG_DIR:-/opt/otherlib/ffmpeg9.0}"
++[ -f "$FFMPEG/lib/pkgconfig/libavfilter.pc" ] || die "FFmpeg tree missing at $FFMPEG"
++export FFMPEG_DIR="$FFMPEG"
++export PKG_CONFIG_PATH="$FFMPEG/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
++
++ORT="${ORT_LIB_LOCATION:-/opt/otherlib/onnxruntime/lib}"
++[ -f "$ORT/libonnxruntime.so.1" ] || die "ONNX Runtime dylib missing at $ORT"
++# ort-sys passes this straight to rustc-link-search, so it must be the
++# directory holding libonnxruntime.so itself, not its parent.
++export ORT_LIB_LOCATION="$ORT"
++# Without this, ort-sys assumes a from-source static build and looks for
++# libonnxruntime.a; with it, the official dylib is linked the way FFmpeg is.
++export ORT_PREFER_DYNAMIC_LINK=1
+diff --git a/src/scripts/debian10-build-freetype.sh b/src/scripts/debian10-build-freetype.sh
+new file mode 100755
+index 00000000..f2768ee6
+--- /dev/null
++++ b/src/scripts/debian10-build-freetype.sh
+@@ -0,0 +1,42 @@
++#!/usr/bin/env bash
++# Builds the freetype the Debian 10 link needs, one freetype newer than
++# buster ships. The rust-skia prebuilt binaries were compiled against a
++# freetype that has the palette and COLR entry points (FT_Palette_Data_Get,
++# FT_Palette_Select, FT_Get_Color_Glyph_Layer) which came with freetype 2.10;
++# buster's 2.9.1 has none of them, so linking skia against the system one
++# fails the whole build on three symbols.
++#
++# Static, for the same reason every other vendored-tree choice here is: the
++# archive's members are pulled into the binary only as far as an undefined
++# reference demands, and nothing else in the bundle asks fontconfig's own
++# freetype.so for anything, so no .so has to ship beside the app.
++#
++#     bash scripts/debian10-build-freetype.sh
++#
++# Skips itself when the output is already there. Zlib, PNG, brotli and the
++# rest stay off: skia rasterises its own pictures, and the freetype that
++# fontconfig links is the system's and is not reproduced here.
++set -euo pipefail
++
++PREFIX=/opt/otherlib/freetype
++[ -f "$PREFIX/lib/libfreetype.a" ] && { echo "already built: $PREFIX/lib/libfreetype.a"; exit 0; }
++
++SRC=/opt/otherlib/freetype-src
++if [ ! -f "$SRC/CMakeLists.txt" ]; then
++    git clone --quiet --depth 1 --branch VER-2-13-3 \
++        https://github.com/freetype/freetype.git "$SRC"
++fi
++
++CMAKE=/opt/runtime/cmake/bin/cmake
++[ -x "$CMAKE" ] || CMAKE=cmake
++
++"$CMAKE" -S "$SRC" -B "$SRC/build" \
++    -DCMAKE_BUILD_TYPE=Release \
++    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
++    -DCMAKE_C_FLAGS="-w -fPIC" \
++    -DBUILD_SHARED_LIBS=OFF \
++    -DFT_DISABLE_ZLIB=TRUE -DFT_DISABLE_BZIP2=TRUE \
++    -DFT_DISABLE_PNG=TRUE -DFT_DISABLE_HARFBUZZ=TRUE \
++    -DFT_DISABLE_BROTLI=TRUE
++"$CMAKE" --build "$SRC/build" --target install -j"$(nproc)"
++echo "freetype installed at $PREFIX/lib/libfreetype.a"
+diff --git a/src/scripts/debian10-build-skia-shim.sh b/src/scripts/debian10-build-skia-shim.sh
+new file mode 100755
+index 00000000..783fce20
+--- /dev/null
++++ b/src/scripts/debian10-build-skia-shim.sh
+@@ -0,0 +1,50 @@
++#!/usr/bin/env bash
++# Builds the one libstdc++ symbol Debian 10 cannot supply to rust-skia's
++# prebuilt binaries: std::_Sp_make_shared_tag::_S_eq(std::type_info const&).
++#
++# skia compiles with -fno-rtti, so its _Sp_counted_ptr_inplace::_M_get_deleter
++# takes the `#else` branch of bits/shared_ptr_base.h and calls _S_eq - a
++# function GCC declares in the header and defines in libstdc++.so. GCC 8's
++# headers predate it and buster's libstdc++.so.6 exports nothing of the sort,
++# so linking Concat stops on "undefined reference to
++# `std::_Sp_make_shared_tag::_S_eq(std::type_info const&)'" and nothing else
++# is wrong. The three freetype entry points skia asks for are the same story
++# in a different library; scripts/debian10-build-freetype.sh answers those.
++#
++# The definition is the one GCC 14 ships, written against the header instead
++# of the library: type_info::operator==. Eight lines of C++, compiled here
++# against this machine's own headers, so the result carries this machine's
++# glibc baseline and ships nothing: the object is linked into concat and no
++# libstdc++ has to travel with the bundle. (The alternative - handing the
++# linker gcc 14's libstdc++.a so it can pull that one member out of it - asks
++# an Ubuntu PPA for a 7 MB archive at build time for the same object, which
++# is why this script exists instead.)
++#
++#     bash scripts/debian10-build-skia-shim.sh
++#
++# Skips itself when the output is already there and no older than the source.
++set -euo pipefail
++
++PREFIX=/opt/otherlib/skia-shim
++OUT="$PREFIX/skia-libstdcxx-shim.o"
++SRC="$(cd "$(dirname "$0")" && pwd)/skia-libstdcxx-shim.cpp"
++
++[ -f "$SRC" ] || { echo "missing $SRC" >&2; exit 1; }
++if [ -f "$OUT" ] && [ "$OUT" -nt "$SRC" ]; then
++    echo "already built: $OUT"
++    exit 0
++fi
++
++command -v clang++ >/dev/null || { echo "clang++ not on PATH" >&2; exit 1; }
++
++mkdir -p "$PREFIX"
++clang++ -c -O2 -fPIC "$SRC" -o "$OUT"
++
++# The symbol the linker will look for, named outright. If a future skia asks
++# for another symbol buster's libstdc++ lacks, this object grows a function;
++# the build failing on an undefined reference is how that gets found.
++nm "$OUT" | grep -q ' T _ZNSt19_Sp_make_shared_tag5_S_eqERKSt9type_info' || {
++    echo "the shim does not define std::_Sp_make_shared_tag::_S_eq" >&2
++    exit 1
++}
++echo "shim built at $OUT"
+diff --git a/src/scripts/skia-libstdcxx-shim.cpp b/src/scripts/skia-libstdcxx-shim.cpp
+new file mode 100644
+index 00000000..7a2ea448
+--- /dev/null
++++ b/src/scripts/skia-libstdcxx-shim.cpp
+@@ -0,0 +1,36 @@
++// The one libstdc++ symbol rust-skia's prebuilt binaries ask for that
++// Debian 10's libstdc++ 8 does not have.
++//
++// skia compiles with -fno-rtti, so its _Sp_counted_ptr_inplace::_M_get_deleter
++// takes the `#else` branch of bits/shared_ptr_base.h and calls
++// std::_Sp_make_shared_tag::_S_eq(std::type_info const&) - a function GCC
++// declares in the header and defines in libstdc++.so. GCC 8's headers predate
++// it entirely (its _M_get_deleter only knows the fake-tag and RTTI paths), and
++// buster's libstdc++.so.6 exports no such symbol, so the final link of Concat
++// fails on it.
++//
++// GCC 14's own definition is type_info::operator== with the fast path inlined:
++// compare __name pointers, fall back to strcmp unless the name starts with '*'.
++// This is that same comparison written through the header instead, which the
++// compiler emits as type_info::operator== anyway:
++//
++//     bool _S_eq(const type_info& t) noexcept { return t == typeid(_Sp_make_shared_tag); }
++//
++// GCC 8's header has no _S_eq to define it against, so the symbol is named
++// outright with an asm label; the type it must answer for is complete in
++// GCC 8's <memory>, which is included for exactly that.
++//
++// The result is linked statically into concat. Nothing is shipped beside the
++// binary and nothing outside this file is asked of a newer libstdc++: on a
++// system whose libstdc++ does export the symbol, the definition in the
++// executable wins, and it answers the same question the same way.
++#include <memory>
++#include <typeinfo>
++
++extern "C" bool concat_sp_make_shared_tag_eq(const std::type_info&) noexcept
++    __asm__("_ZNSt19_Sp_make_shared_tag5_S_eqERKSt9type_info");
++
++extern "C" bool concat_sp_make_shared_tag_eq(const std::type_info& t) noexcept
++{
++    return t == typeid(std::_Sp_make_shared_tag);
++}

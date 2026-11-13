@@ -1,0 +1,17 @@
+{
+    "appid": "org.standalones.concat",
+    "name": "Concat",
+    "version": "VVVV",
+    "arch": ["AAAA"],
+    "permissions": {
+        "autostart": false,
+        "notification": true,
+        "trayicon": true,
+        "clipboard": true,
+        "account": false,
+        "bluetooth": false,
+        "camera": false,
+        "audio_record": true,
+        "installed_apps": false
+    }
+}

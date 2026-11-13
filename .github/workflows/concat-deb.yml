@@ -1,0 +1,560 @@
+name: Concat deepin v20 build
+
+# Builds jub0t/Concat on Debian 10 (buster, glibc 2.28) for amd64 and
+# arm64 and packages it as a deepin v20 deb under /opt/apps/<appid>.
+#
+# Three things make this different from upstream's own build-app.yml:
+#
+#   - The floor. Upstream builds on ubuntu-22.04, whose glibc is 2.35; a
+#     binary linked there cannot start on UOS/deepin V20. Everything here
+#     runs in python:3.11-buster instead, so the linker's baseline is
+#     2.28 - and the finished binary and every library shipped beside it
+#     are checked against it before the deb exists.
+#   - The skia gap. rust-skia's prebuilt binaries were compiled against a
+#     libstdc++ and a freetype newer than buster's. Nothing that could
+#     supply std::_Sp_make_shared_tag::_S_eq dynamically will do: every
+#     libstdc++ that has it is GCC 9+, and the symbol carries
+#     GLIBCXX_3.4.26 where deepin v20 ships 3.4.25. So the answer is a
+#     shim - one function compiled here, linked into the binary - plus a
+#     static freetype for the three palette entry points buster's 2.9.1
+#     never had. Both are built by scripts that arrive as patches from
+#     assets/ and are described in debian10-build-env.sh.
+#   - Three patches instead of a fixed recipe, because upstream moves: each
+#     one is skipped when a fresh clone already has it, so a run against
+#     the newest upstream applies only what is still missing.
+#
+# The build environment's machine paths live in one script,
+# src/scripts/debian10-build-env.sh, which this job sources rather than
+# restating: FFmpeg and ONNX Runtime are pointed at trees fetched here
+# through upstream's own scripts/ci/fetch.sh (pinned in deps.lock), and
+# the rpath that lets the finished binary find lib/ beside itself is
+# prepended to RUSTFLAGS before the script adds the shim and the freetype
+# archive to it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "上游 tag / 分支 / commit（留空使用最新 release）"
+        required: false
+        default: ""
+      rev:
+        description: "deepin 包版本尾号（默认 1，重建或补丁更新时递增）"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  PKG_NAME: org.standalones.concat
+  UPSTREAM: jub0t/Concat
+  # CMake 4.4.2 is what the build host validated; buster's own 3.13.4 is
+  # older than the 3.14 ggml asks for. manylinux_2_17 wheels, so they run
+  # on this glibc.
+  CMAKE_VERSION: "4.4.2"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Which upstream ref to build. The deb version is not decided here: it
+  # comes from the workspace's Cargo.toml in the checkout, which is what
+  # is actually built - a tag and its Cargo.toml can disagree on a
+  # release candidate.
+  # --------------------------------------------------------------------------
+  resolve-ref:
+    name: Resolve upstream ref
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+    steps:
+      - name: Resolve ref
+        id: resolve
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          REF="${INPUT_REF:-}"
+          if [ -z "$REF" ]; then
+            REF="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM}/releases/latest" \
+              | python3 -c 'import sys,json; sys.stdout.write(json.load(sys.stdin).get("tag_name",""))' || true)"
+          fi
+          if [ -z "$REF" ]; then
+            # API rate limit / no release: fall back to the newest v* tag.
+            REF="$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" 'v*' \
+              | awk '{print $2}' | sed 's#refs/tags/##' | sort -V | tail -n1)"
+          fi
+          [ -n "$REF" ] || { echo "::error::could not resolve an upstream ref" >&2; exit 1; }
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "Building ${UPSTREAM} @ ${REF}"
+
+  # --------------------------------------------------------------------------
+  # Both architectures natively, in the Debian 10 container. The patches
+  # under assets/ carry the compatibility fixes; the glibc, libstdc++ and
+  # CXXABI ceilings are the ones deepin v20 actually ships.
+  # --------------------------------------------------------------------------
+  build:
+    name: Build deb (${{ matrix.dearch }})
+    needs: resolve-ref
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: python:3.11-buster
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `ffmpeg` and `ort` name the rows scripts/ci/deps.lock uses;
+          # `ggml` says whether whisper's CPU kernels are one shared
+          # library or a module per x86_64 generation (build-app.yml's
+          # `variants`: one bundle runs AVX2 kernels on a Haswell and
+          # still starts on a Sandy Bridge, which a single tuned build
+          # cannot do). ARM reads none of it and is built static.
+          - dearch: amd64
+            runner: ubuntu-latest
+            ffmpeg: linux64
+            ort: x64
+            ggml: variants
+          - dearch: arm64
+            runner: ubuntu-22.04-arm
+            ffmpeg: linuxarm64
+            ort: aarch64
+            ggml: static
+    env:
+      REF: ${{ needs.resolve-ref.outputs.ref }}
+      # ggml tunes itself to the machine it is built on unless told
+      # otherwise, and this binary runs on other machines - a runner with
+      # SVE or AVX-512 would leave one that faults elsewhere. whisper's
+      # build script forwards every GGML_* variable to CMake as a define.
+      GGML_NATIVE: "OFF"
+      GGML_BACKEND_DL: ${{ matrix.ggml == 'variants' && 'ON' || 'OFF' }}
+      GGML_CPU_ALL_VARIANTS: ${{ matrix.ggml == 'variants' && 'ON' || 'OFF' }}
+
+    steps:
+      - name: Fix buster sources
+        run: |
+          set -euo pipefail
+          # Debian 10 is archived: main + security live on archive.debian.org.
+          # buster-updates is no longer served and only adds noise. The
+          # valid-until setting below covers apt.llvm.org's repo too.
+          sed -i \
+            -e 's|deb.debian.org|archive.debian.org|g' \
+            -e 's|security.debian.org|archive.debian.org|g' \
+            -e '/buster-updates/d' \
+            /etc/apt/sources.list
+          echo 'Acquire::Check-Valid-Until "false";' \
+            | tee /etc/apt/apt.conf.d/99-archive-no-valid-until >/dev/null
+          cat /etc/apt/sources.list
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config binutils file dpkg-dev \
+            curl wget git ca-certificates xz-utils \
+            lsb-release software-properties-common gnupg \
+            libssl-dev \
+            libfontconfig1-dev libfreetype6-dev libasound2-dev \
+            libgtk-3-dev libglib2.0-dev libgl1-mesa-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 \
+            libx11-dev libxext-dev libxtst-dev libxfixes-dev
+
+      # ggml's CMakeLists asks for 3.14 and buster ships 3.13.4. The
+      # manylinux wheels are glibc 2.17, and this is the same version the
+      # build host was validated with.
+      - name: CMake
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --disable-pip-version-check \
+            "cmake==${CMAKE_VERSION}"
+          hash -r
+          cmake --version | head -1
+
+      # clang, because ggml's aarch64 intrinsics (vld1q_s8_x4 and friends)
+      # are turned into plain int by buster's GCC 8.3; and libclang, for
+      # bindgen. clang++ must also be on PATH as `clang++`: it is what
+      # debian10-build-env.sh asks for, and what the whisper-rs-sys patch
+      # runs `-print-file-name=libstdc++fs.a` against - GCC 8 keeps
+      # std::filesystem out of libstdc++.so, in an archive of its own.
+      - name: LLVM 20
+        run: |
+          set -euo pipefail
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          /tmp/llvm.sh 20
+          # Named outright rather than left to llvm.sh's default action:
+          # clang++-20 is what debian10-build-env.sh asks for by name, and
+          # libclang-20-dev is what bindgen loads through LIBCLANG_PATH.
+          apt-get update
+          apt-get install -y --no-install-recommends clang-20 libclang-20-dev llvm-20
+          ln -sf /usr/bin/clang-20 /usr/local/bin/clang
+          ln -sf /usr/bin/clang++-20 /usr/local/bin/clang++
+          clang --version | head -1
+          fs="$(clang++ -print-file-name=libstdc++fs.a)"
+          test -f "$fs" || { echo "::error::libstdc++fs.a not found at $fs"; exit 1; }
+          echo "libstdc++fs.a: $fs"
+
+      # After the toolchain, not first: actions/checkout needs git, which
+      # this container only has once the step above has installed it. The
+      # steps before it touch nothing in the workspace.
+      - uses: actions/checkout@v4
+
+      - name: Fetch upstream and apply deepin v20 patches
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          rm -rf "$WORK/upstream"
+          # Full history: git apply --3way needs the pre-image blobs when a
+          # patch drifts slightly from the ref it was generated against.
+          git clone --quiet "https://github.com/${UPSTREAM}.git" "$WORK/upstream"
+          git -C "$WORK/upstream" checkout --quiet --detach "$REF"
+          git -C "$WORK/upstream" log -1 --format='source: %h %s'
+
+          for patch in "$WORK/assets/$PKG_NAME"/patches/*.patch; do
+            name="$(basename "$patch")"
+            if git -C "$WORK/upstream" apply --check --reverse "$patch" >/dev/null 2>&1; then
+              echo "already applied, skipping: $name"
+              continue
+            fi
+            if ! git -C "$WORK/upstream" apply --3way "$patch"; then
+              echo "::error file=assets/$PKG_NAME/patches/$name::补丁无法应用到 ${REF}；上游改动了相关文件，请 rebase 该补丁。"
+              exit 1
+            fi
+            echo "applied: $name"
+          done
+
+      # The channel the workspace's rust-toolchain.toml pins, installed by
+      # name, so the runner never also fetches a stable it will not use.
+      - name: The pinned toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$WORK/upstream/src/rust-toolchain.toml")"
+          [ -n "$channel" ] || { echo "::error::no channel in rust-toolchain.toml" >&2; exit 1; }
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$channel"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
+      - name: Read the version
+        id: version
+        env:
+          INPUT_REV: ${{ inputs.rev }}
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$WORK/upstream/src/Cargo.toml" | head -1)"
+          [ -n "$version" ] || { echo "::error::no version in Cargo.toml" >&2; exit 1; }
+          rev="${INPUT_REV:-1}"
+          # `~` sorts before everything, so a rebuilt deb is always newer
+          # than the upstream package's own version.
+          deb_version="$(printf '%s' "$version" | sed 's/-/~/g')+deepin20.${rev}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "deb_version=${deb_version}" >> "$GITHUB_OUTPUT"
+          echo "Concat ${version} -> deb ${deb_version}"
+
+      # Every prebuilt dependency comes from upstream's own lock file, so
+      # this job downloads exactly the bytes upstream's release would.
+      - name: Fetch FFmpeg and ONNX Runtime
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          fetch="$WORK/upstream/scripts/ci/fetch.sh"
+
+          "$fetch" "ffmpeg-${{ matrix.ffmpeg }}" "$WORK/ffmpeg.tar.xz"
+          mkdir -p "$WORK/ffmpeg-dev"
+          tar -xf "$WORK/ffmpeg.tar.xz" -C "$WORK/ffmpeg-dev" --strip-components=1
+          test -f "$WORK/ffmpeg-dev/lib/pkgconfig/libavfilter.pc"
+
+          "$fetch" "onnxruntime-linux-${{ matrix.ort }}" "$WORK/onnxruntime.tgz"
+          mkdir -p "$WORK/onnx"
+          tar -xzf "$WORK/onnxruntime.tgz" -C "$WORK/onnx" --strip-components=1
+          test -f "$WORK/onnx/lib/libonnxruntime.so.1"
+          # The tarball carries the soname and the full version; the linker
+          # asks for the bare name. readlink -f walks the chain to the real
+          # file, so the link never ends up pointing at another symlink.
+          if [ ! -e "$WORK/onnx/lib/libonnxruntime.so" ]; then
+            real="$(readlink -f "$WORK/onnx/lib/libonnxruntime.so.1")"
+            [ -n "$real" ] || { echo "::error::no libonnxruntime.so.1 to link from"; exit 1; }
+            ln -sf "$(basename "$real")" "$WORK/onnx/lib/libonnxruntime.so"
+          fi
+          echo "ffmpeg: $(du -sh "$WORK/ffmpeg-dev" | cut -f1), onnx: $(du -sh "$WORK/onnx" | cut -f1)"
+
+      # The two answers to the skia gap, built here: a shim object for the
+      # one libstdc++ symbol buster lacks, and a static freetype for the
+      # three entry points buster's 2.9.1 lacks. Both skip themselves when
+      # the output is already there.
+      - name: Build the skia shim and the freetype archive
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          bash "$WORK/upstream/src/scripts/debian10-build-skia-shim.sh"
+          bash "$WORK/upstream/src/scripts/debian10-build-freetype.sh"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          export PATH="$HOME/.cargo/bin:$PATH"
+
+          # The binary must find the libraries that ship beside it. Old-style
+          # DT_RPATH (--disable-new-dtags) rather than DT_RUNPATH, because
+          # RUNPATH is not transitive: libavformat's own load of libavcodec
+          # would ignore it, and a dlopen'd ggml CPU module would too.
+          export RUSTFLAGS='-C link-arg=-Wl,-rpath,$ORIGIN/lib -C link-arg=-Wl,--disable-new-dtags'
+          export FFMPEG_DIR="$WORK/ffmpeg-dev"
+          export ORT_DIR="$WORK/onnx"
+          export ORT_LIB_LOCATION="$WORK/onnx/lib"
+          export LD_LIBRARY_PATH="$WORK/ffmpeg-dev/lib"
+
+          # Machine paths, the shim and the freetype link-args: one script,
+          # shared with a build on the real host.
+          source "$WORK/upstream/src/scripts/debian10-build-env.sh"
+
+          cd "$WORK/upstream/src"
+          cargo build --profile app -p concat 2>&1 | tee build.log
+
+      - name: Build log to the summary (failure only)
+        if: failure()
+        run: |
+          if [ -f "${GITHUB_WORKSPACE:-$PWD}/upstream/src/build.log" ]; then
+            {
+              echo "### Build failed: ${{ matrix.dearch }}"
+              echo '```'
+              tail -n 150 "${GITHUB_WORKSPACE:-$PWD}/upstream/src/build.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # The folder the deb is made from: the program, every library that
+      # travels with it, the desktop entry and the icon.
+      - name: Stage
+        id: stage
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          # SRC is the upstream checkout, WS the cargo workspace inside it:
+          # the repository root carries scripts/ and assets/, the workspace
+          # carries Cargo.toml and the target directory.
+          SRC="$WORK/upstream"
+          WS="$SRC/src"
+          PKG_ROOT="$WORK/pkg"
+          APP_DIR="/opt/apps/$PKG_NAME"
+          APP="$PKG_ROOT$APP_DIR"
+
+          rm -rf "$PKG_ROOT"
+          mkdir -p "$APP/files/lib" "$APP/files/doc" \
+                   "$APP/entries/applications" \
+                   "$APP/entries/icons/hicolor/256x256/apps" \
+                   "$PKG_ROOT/DEBIAN" "$PKG_ROOT/usr/bin"
+
+          install -Dm755 "$WS/target/app/concat" "$APP/files/concat"
+
+          # FFmpeg and ONNX Runtime are not on a deepin machine in the
+          # versions Concat needs, so they ship - found through the rpath
+          # the build step put on the binary.
+          cp -a "$WORK/ffmpeg-dev/lib/"*.so* "$APP/files/lib/"
+          cp -a "$WORK/onnx/lib/"libonnxruntime*.so* "$APP/files/lib/"
+
+          # whisper's shared libraries and its CPU modules, one per x86_64
+          # generation, from where whisper-rs-sys installed them. The build
+          # also copies them beside the binary for `cargo run`, but a build
+          # the cache satisfied does not run that script again.
+          if [ "$GGML_BACKEND_DL" = ON ]; then
+            # Several whisper-rs-sys OUT_DIRs can be lying around when a
+            # cache served part of the build; only the newest one belongs
+            # to this build, and it is the one that has lib/ under it.
+            shopt -s nullglob
+            bins=( "$WS"/target/app/build/whisper-rs-sys-*/out/bin )
+            shopt -u nullglob
+            [ ${#bins[@]} -gt 0 ] || {
+              echo "::error::whisper-rs-sys produced no build directory"; exit 1; }
+            out=""
+            for bin in "${bins[@]}"; do
+              if [ -z "$out" ] || [ "$bin" -nt "$out" ]; then out="$bin"; fi
+            done
+            out="${out%/bin}"
+            echo "whisper's build: $out"
+            shopt -s nullglob
+            runtime=( "$out"/lib*/libwhisper.so* "$out"/lib*/libggml*.so* \
+                      "$out"/bin/libggml-cpu*.so "$out"/lib*/libggml-cpu*.so )
+            shopt -u nullglob
+            [ ${#runtime[@]} -gt 0 ] || {
+              echo "::error::whisper's shared build produced nothing under $out"; exit 1; }
+            cp -a "${runtime[@]}" "$APP/files/lib/"
+            # What a release must not ship without: the baseline module and
+            # the two that carry the AVX2 and SSE4.2 kernels.
+            for module in x64 sandybridge haswell; do
+              test -f "$APP/files/lib/libggml-cpu-$module.so" || {
+                echo "::error::libggml-cpu-$module.so is missing from the build"; exit 1; }
+            done
+          fi
+
+          cp "$WORK/assets/$PKG_NAME/info" "$APP/info"
+          install -m644 "$WORK/assets/$PKG_NAME/$PKG_NAME.desktop" \
+            "$APP/entries/applications/$PKG_NAME.desktop"
+          install -m644 "$SRC/assets/icons/concat_logo_256.png" \
+            "$APP/entries/icons/hicolor/256x256/apps/$PKG_NAME.png"
+
+          install -Dm644 "$SRC/LICENSE" "$APP/files/doc/copyright"
+          install -Dm644 "$SRC/THIRD_PARTY_NOTICES.md" "$APP/files/doc/THIRD_PARTY_NOTICES.md"
+
+          # On the path, so `concat` works from a terminal as well as from
+          # the menu entry. The desktop file names the installed path
+          # outright, so it does not depend on this.
+          printf '#!/bin/sh\nexec /opt/apps/%s/files/concat "$@"\n' "$PKG_NAME" \
+            > "$PKG_ROOT/usr/bin/concat"
+          chmod 755 "$PKG_ROOT/usr/bin/concat"
+
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          echo "pkg_root=$PKG_ROOT" >> "$GITHUB_OUTPUT"
+
+      # Every ELF that ships, against the ceiling deepin v20 has. The
+      # binary is checked with them because it links the same libstdc++:
+      # a symbol the system cannot answer for is a program that does not
+      # start, found here rather than on somebody's machine.
+      - name: Verify glibc 2.28 / libstdc++ 3.4.25
+        env:
+          APP: ${{ steps.stage.outputs.app }}
+        run: |
+          set -euo pipefail
+          # deepin v20 is Debian buster underneath: glibc 2.28, and a
+          # libstdc++ that tops out at GLIBCXX_3.4.25 / CXXABI_1.3.11.
+          # Anything needing more would have to ship one, which is what
+          # this package deliberately does not do.
+          check() {
+            local file="$1" label="$2" kind version ceiling
+            for kind in GLIBC GLIBCXX CXXABI; do
+              case "$kind" in
+                GLIBC)  ceiling="2.28" ;;
+                GLIBCXX) ceiling="3.4.25" ;;
+                CXXABI) ceiling="1.3.11" ;;
+              esac
+              # Anchored on a digit so GLIBC_PRIVATE and friends, which
+              # objdump reports too, are not read as a version.
+              version="$(objdump -T "$file" | grep -o "${kind}_[0-9][0-9.]*" \
+                | sed "s/^${kind}_//" | sort -uV | tail -1 || true)"
+              [ -n "$version" ] || continue
+              if ! dpkg --compare-versions "$version" le "$ceiling"; then
+                echo "::error::$label requires ${kind}_${version}; deepin v20 only has ${ceiling}"
+                exit 1
+              fi
+              echo "$label: max ${kind}_${version} (<= ${ceiling})"
+            done
+          }
+
+          check "$APP/files/concat" "concat"
+          for lib in "$APP"/files/lib/*.so*; do
+            [ -f "$lib" ] || continue
+            # Symlinks point at a file that is checked on its own.
+            if [ -L "$lib" ]; then continue; fi
+            check "$lib" "$(basename "$lib")"
+          done
+
+      # The binary, launched with nothing but its own folder to load from:
+      # every NEEDED resolves through the rpath, and --version exits 0.
+      # Nothing here needs a display, so no Xvfb - and `--smoke`, which
+      # opens a window, is left to upstream's own smoke-linux.sh.
+      - name: Smoke test the staged folder
+        env:
+          APP: ${{ steps.stage.outputs.app }}
+        run: |
+          set -euo pipefail
+          report="$(env -u LD_LIBRARY_PATH ldd "$APP/files/concat" || true)"
+          if grep -qi 'not found' <<<"$report"; then
+            {
+              echo "### Unresolved libraries: ${{ matrix.dearch }}"
+              echo '```'
+              echo "$report"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "$report"
+            echo "::error::the binary does not resolve every library from its own folder"
+            exit 1
+          fi
+          out="$(env -u LD_LIBRARY_PATH "$APP/files/concat" --version 2>&1)" || {
+            echo "::error::concat --version failed:"; echo "$out"; exit 1; }
+          echo "$out"
+          grep -q '^concat ' <<<"$out" || {
+            echo "::error::unexpected --version output: $out"; exit 1; }
+
+      - name: Package deepin deb
+        id: package
+        env:
+          DEB_ARCH: ${{ matrix.dearch }}
+          APP: ${{ steps.stage.outputs.app }}
+          PKG_ROOT: ${{ steps.stage.outputs.pkg_root }}
+          DEB_VERSION: ${{ steps.version.outputs.deb_version }}
+        run: |
+          set -euo pipefail
+          WORK="${GITHUB_WORKSPACE:-$PWD}"
+          OUT_DIR="$WORK/out"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          cp "$WORK/assets/$PKG_NAME/control" "$PKG_ROOT/DEBIAN/control"
+
+          # Dependencies come from the binary and buster's own shlibs, so
+          # libc6 is recorded as (>= 2.28) rather than a newer
+          # distribution's. The libraries in files/lib are this package's
+          # own: they are found, and --ignore-missing-info keeps them out
+          # of the dependency list instead of failing on them.
+          DEPS_DIR="$WORK/deps"
+          rm -rf "$DEPS_DIR"
+          mkdir -p "$DEPS_DIR/debian"
+          printf 'Source: concat\n\nPackage: concat\nArchitecture: any\n' \
+            > "$DEPS_DIR/debian/control"
+          SHLIBS="$(cd "$DEPS_DIR" && LC_ALL=C dpkg-shlibdeps -O --ignore-missing-info \
+            -l"$APP/files/lib" "$APP/files/concat" 2>/dev/null \
+            | sed -n 's/^shlibs:Depends=//p')"
+          [ -n "$SHLIBS" ] || { echo "::error::dpkg-shlibdeps produced no dependencies"; exit 1; }
+          echo "shlibs: $SHLIBS"
+
+          INSTALLED_SIZE="$(du -sk "$APP" | cut -f1)"
+          sed -i "s#VVVV#${DEB_VERSION}#g;s#AAAA#${DEB_ARCH}#g;s#SSSS#${INSTALLED_SIZE}#g;s#DDDD#${SHLIBS}#g" \
+            "$PKG_ROOT/DEBIAN/control"
+          sed -i "s#VVVV#${DEB_VERSION}#g;s#AAAA#${DEB_ARCH}#g" "$APP/info"
+
+          # The deepin info file is JSON: validate it before building the deb.
+          python3 -m json.tool "$APP/info" >/dev/null
+          grep -q "\"appid\": \"${PKG_NAME}\"" "$APP/info"
+          grep -q "\"arch\": \[\"${DEB_ARCH}\"\]" "$APP/info"
+          grep -q "^Version: ${DEB_VERSION}$" "$PKG_ROOT/DEBIAN/control"
+
+          find "$PKG_ROOT" -type d -exec chmod 755 {} \;
+          chmod 644 "$PKG_ROOT/DEBIAN/control" "$APP/info" \
+            "$APP/entries/applications/$PKG_NAME.desktop" \
+            "$APP/entries/icons/hicolor/256x256/apps/$PKG_NAME.png"
+
+          FILENAME="${PKG_NAME}_${DEB_VERSION}_${DEB_ARCH}.deb"
+          dpkg-deb --root-owner-group -Zxz -b "$PKG_ROOT" "$OUT_DIR/$FILENAME"
+
+          echo "== control =="
+          dpkg-deb -I "$OUT_DIR/$FILENAME" | sed -n '1,20p'
+          # Validate the info file from inside the finished package as well.
+          dpkg-deb --fsys-tarfile "$OUT_DIR/$FILENAME" \
+            | tar -xO "./opt/apps/$PKG_NAME/info" | python3 -m json.tool >/dev/null
+
+          echo "filename=${FILENAME}" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR/"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: concat-${{ matrix.dearch }}
+          path: out/*.deb
+          if-no-files-found: error
+
+      - name: Upload to WebDAV
+        uses: bxb100/action-upload-webdav@v1
+        with:
+          webdav_address: https://webdav.pcloud.com
+          webdav_username: ${{ secrets.WEBDAV_USERNAME }}
+          webdav_password: ${{ secrets.WEBDAV_PASSWORD }}
+          webdav_upload_path: "/github"
+          files: "out/*.deb"

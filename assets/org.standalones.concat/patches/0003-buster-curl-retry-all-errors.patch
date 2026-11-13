@@ -1,0 +1,13 @@
+diff --git a/scripts/ci/fetch.sh b/scripts/ci/fetch.sh
+index b067cdd1..38a446e4 100755
+--- a/scripts/ci/fetch.sh
++++ b/scripts/ci/fetch.sh
+@@ -63,7 +63,7 @@ fi
+ 
+ echo "fetch.sh: $name from $url"
+ mkdir -p "$(dirname "$out")"
+-curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$out" "$url"
++curl -fsSL --retry 5 --retry-connrefused --connect-timeout 30 -o "$out" "$url"
+ 
+ got=$(digest "$out")
+ if [ "$got" != "$want" ]; then

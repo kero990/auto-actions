@@ -1,0 +1,16 @@
+Package: org.standalones.concat
+Version: VVVV
+Architecture: AAAA
+Installed-Size: SSSS
+Depends: DDDD, libgtk-3-0, libxkbcommon0, libxkbcommon-x11-0, libgl1
+Recommends: libwayland-client0
+Section: video
+Priority: optional
+Maintainer: kero990 <kero990@qq.com>
+Homepage: https://concat.standalones.org/
+Description: Concat 视频编辑器 (deepin v20 重编译)
+ Concat 是一款使用 Rust 与 Slint 编写的视频编辑器，支持时间线剪辑、
+ 字幕、语音转写与抠像等 AI 功能。
+ 本包在 Debian 10 (glibc 2.28) 容器内从源码编译，可运行于 UOS/Deepin
+ V20 及更新系统；FFmpeg 与 ONNX Runtime 随包安装在
+ /opt/apps/org.standalones.concat/files/lib 下。

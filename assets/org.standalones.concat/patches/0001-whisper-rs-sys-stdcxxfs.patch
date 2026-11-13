@@ -1,0 +1,49 @@
+diff --git a/src/patches/whisper-rs-sys/build.rs b/src/patches/whisper-rs-sys/build.rs
+index 12d83c09..f0fe7953 100644
+--- a/src/patches/whisper-rs-sys/build.rs
++++ b/src/patches/whisper-rs-sys/build.rs
+@@ -337,6 +337,7 @@ fn main() {
+     } else {
+         link_static();
+     }
++    link_stdcxx_fs();
+ 
+     println!(
+         "cargo:WHISPER_CPP_VERSION={}",
+@@ -457,6 +458,36 @@ fn link_static() {
+     }
+ }
+ 
++// std::filesystem sat in its own libstdc++fs.a up to GCC 8 (Debian 10 buster
++// ships 8.3); GCC 9 folded it into libstdc++ itself. ggml's backend registry
++// is C++ and calls std::filesystem, so on an old toolchain the link needs the
++// archive. Ask the compiler where the archive is: `-print-file-name` answers
++// with a real path only when one exists - on GCC 9+ it is present as a stub
++// or gone, and then none of this is needed, so the fix stays quiet on every
++// other CI host.
++fn link_stdcxx_fs() {
++    let target = env::var("TARGET").unwrap_or_default();
++    if !target.contains("linux-gnu") || target.contains("android") || target.contains("musl") {
++        return;
++    }
++
++    let cxx = env::var("CXX").unwrap_or_else(|_| "c++".into());
++    let out = std::process::Command::new(&cxx)
++        .arg("-print-file-name=libstdc++fs.a")
++        .output();
++    let path = out
++        .ok()
++        .map(|o| String::from_utf8_lossy(&o.stdout).trim_matches('\n').to_string())
++        .unwrap_or_default();
++    let path = std::path::PathBuf::from(&path);
++    if path.is_file() {
++        if let Some(dir) = path.parent() {
++            println!("cargo:rustc-link-search=native={}", dir.display());
++        }
++        println!("cargo:rustc-link-lib=static=stdc++fs");
++    }
++}
++
+ // From https://github.com/alexcrichton/cc-rs/blob/fba7feded71ee4f63cfe885673ead6d7b4f2f454/src/lib.rs#L2462
+ fn get_cpp_link_stdlib(target: &str) -> Option<&'static str> {
+     if target.contains("msvc") {
