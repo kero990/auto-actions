@@ -43,6 +43,7 @@ jobs:
           apt-get update
           apt-get install -y \
             build-essential pkg-config curl wget git ca-certificates \
+            cmake libdbus-1-dev libkrb5-dev \
             dpkg-dev file
           apt-get install -y -t buster-backports \
             libasound2-dev libfontconfig1-dev libfreetype6-dev \
@@ -76,20 +77,15 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
 
-          echo "== Building CLI =="
-          cargo build -p oxideterm-cli --release
-
-          echo "== Building RDP helper =="
-          cargo build -p oxideterm-rdp-helper --release
-
-          echo "== Building VNC helper =="
-          cargo build -p oxideterm-vnc-helper --release
-
-          echo "== Building Update helper =="
-          cargo build -p oxideterm-update --bin oxideterm-update-helper --release
-
-          echo "== Building main app =="
-          cargo build -p oxideterm-gpui-app --release
+          # Upstream now builds these three packages in a single invocation.
+          # The former oxideterm-rdp-helper / oxideterm-vnc-helper crates no
+          # longer exist; remote desktop support moved to plugins, so naming
+          # them explicitly makes Cargo fail before any compiling starts.
+          cargo build --release \
+            -p oxideterm-cli \
+            -p oxideterm-gpui-app \
+            -p oxideterm-update \
+            --bins
 
       - name: Assemble package
         env:
@@ -105,34 +101,26 @@ jobs:
 
           # Deepin /opt/apps layout
           APPID_DIR="$PKG_ROOT/opt/apps/$PKG_NAME"
-          mkdir -p "$APPID_DIR/files/cli-bin/$RUST_TARGET" \
-                   "$APPID_DIR/files/helpers/$RUST_TARGET" \
-                   "$APPID_DIR/files/agents" \
-                   "$APPID_DIR/files/icons" \
+          RES_DIR="$APPID_DIR/files/resources"
+          mkdir -p "$RES_DIR/cli-bin/$RUST_TARGET" \
                    "$APPID_DIR/entries/applications" \
                    "$APPID_DIR/entries/icons/hicolor/256x256/apps" \
                    "$PKG_ROOT/DEBIAN"
 
-          # Copy binaries
-          cp "$SRC/target/release/oxideterm" "$APPID_DIR/files/cli-bin/$RUST_TARGET/"
-          cp "$SRC/target/release/oxideterm-rdp-helper" "$APPID_DIR/files/helpers/$RUST_TARGET/"
-          cp "$SRC/target/release/oxideterm-vnc-helper" "$APPID_DIR/files/helpers/$RUST_TARGET/"
-          cp "$SRC/target/release/oxideterm-update-helper" "$APPID_DIR/files/helpers/$RUST_TARGET/"
+          # Main app binary
           cp "$SRC/target/release/oxideterm-native" "$APPID_DIR/files/"
 
-          # Copy pre-built agents if present
-          if [ -d "$SRC/crates/oxideterm-gpui-app/resources/agents" ]; then
-            cp -r "$SRC/crates/oxideterm-gpui-app/resources/agents/"* "$APPID_DIR/files/agents/"
-          fi
+          # Bundled CLI companion. The app resolves it from
+          # resources/cli-bin/<target>/ and installs it on demand from Settings;
+          # no /usr/bin symlink is shipped.
+          cp "$SRC/target/release/oxideterm" \
+             "$RES_DIR/cli-bin/$RUST_TARGET/oxideterm"
 
-          # Copy icons if present
-          if [ -d "$SRC/crates/oxideterm-gpui-app/resources/icons" ]; then
-            cp -r "$SRC/crates/oxideterm-gpui-app/resources/icons/"* "$APPID_DIR/files/icons/"
-            if [ -f "$SRC/crates/oxideterm-gpui-app/resources/icons/256x256.png" ]; then
-              cp "$SRC/crates/oxideterm-gpui-app/resources/icons/256x256.png" "$APPID_DIR/entries/icons/hicolor/256x256/apps/$PKG_NAME.png"
-            elif [ -f "$SRC/crates/oxideterm-gpui-app/resources/icons/icon.png" ]; then
-              cp "$SRC/crates/oxideterm-gpui-app/resources/icons/icon.png" "$APPID_DIR/entries/icons/hicolor/256x256/apps/$PKG_NAME.png"
-            fi
+          # Runtime icon resources are looked up next to the executable.
+          cp -r "$SRC/crates/oxideterm-gpui-app/resources/icons" "$RES_DIR/icons"
+
+          if [ -f "$RES_DIR/icons/icon.png" ]; then
+            cp "$RES_DIR/icons/icon.png" "$APPID_DIR/entries/icons/hicolor/256x256/apps/$PKG_NAME.png"
           fi
 
           # info file
@@ -190,8 +178,7 @@ jobs:
           chmod 644 "$APPID_DIR/info"
           chmod 644 "$APPID_DIR/entries/applications/$PKG_NAME.desktop"
           chmod +x "$APPID_DIR/files/oxideterm-native"
-          chmod +x "$APPID_DIR/files/cli-bin/$RUST_TARGET/oxideterm"
-          chmod +x "$APPID_DIR/files/helpers/$RUST_TARGET/"*
+          chmod +x "$RES_DIR/cli-bin/$RUST_TARGET/oxideterm"
 
           # Replace placeholders
           VERSION=$(curl -s https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases/latest | grep '"tag_name"' | head -1 | cut -d'"' -f4)
