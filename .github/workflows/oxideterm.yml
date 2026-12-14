@@ -33,6 +33,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use Debian archive mirrors
+        run: |
+          # Debian 11 is EOL; deb.debian.org no longer serves its security
+          # pool, so point apt at archive.debian.org and ignore Valid-Until.
+          sed -i 's|deb.debian.org|archive.debian.org|g; s|security.debian.org|archive.debian.org|g' /etc/apt/sources.list
+          echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until
+
       - name: Install dependencies
         run: |
           apt-get update
