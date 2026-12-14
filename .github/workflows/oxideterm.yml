@@ -10,6 +10,7 @@ jobs:
     container:
       image: python:3.11-buster
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -43,7 +44,7 @@ jobs:
           apt-get update
           apt-get install -y \
             build-essential pkg-config curl wget git ca-certificates \
-            cmake libdbus-1-dev libkrb5-dev \
+            libdbus-1-dev libkrb5-dev \
             dpkg-dev file
           apt-get install -y -t buster-backports \
             libasound2-dev libfontconfig1-dev libfreetype6-dev \
@@ -54,6 +55,13 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxcb-xinerama0-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libunwind-dev libudev-dev
+      - name: Install CMake
+        run: |
+          # buster ships CMake 3.13, but wasmtime's build script uses
+          # file(CONFIGURE), which requires CMake >= 3.18.
+          python3 -m pip install --no-cache-dir "cmake>=3.20"
+          cmake --version
+
       - name: Install clang
         run: |
           apt install -y lsb-release wget software-properties-common gnupg
