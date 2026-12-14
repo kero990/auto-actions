@@ -8,7 +8,7 @@ jobs:
     name: Build OxideTerm (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     container:
-      image: python:3.11-buster
+      image: python:3.11-bullseye
     strategy:
       fail-fast: false
       matrix:
@@ -33,20 +33,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fix buster sources
-        run: |
-          sed -i 's|deb.debian.org|archive.debian.org|g' /etc/apt/sources.list
-          sed -i '/stretch-updates/d' /etc/apt/sources.list
-          echo 'deb http://archive.debian.org/debian buster-backports main' >> /etc/apt/sources.list
-
       - name: Install dependencies
         run: |
           apt-get update
           apt-get install -y \
             build-essential pkg-config curl wget git ca-certificates \
-            libdbus-1-dev libkrb5-dev \
-            dpkg-dev file
-          apt-get install -y -t buster-backports \
+            clang libclang-dev libdbus-1-dev libkrb5-dev \
+            dpkg-dev file \
             libasound2-dev libfontconfig1-dev libfreetype6-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libgtk-3-dev libssl-dev \
@@ -55,20 +48,13 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxcb-xinerama0-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libunwind-dev libudev-dev
+
       - name: Install CMake
         run: |
-          # buster ships CMake 3.13, but wasmtime's build script uses
+          # Guarantee a recent CMake; wasmtime's build script needs
           # file(CONFIGURE), which requires CMake >= 3.18.
           python3 -m pip install --no-cache-dir "cmake>=3.20"
           cmake --version
-
-      - name: Install clang
-        run: |
-          apt install -y lsb-release wget software-properties-common gnupg
-          wget https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          ./llvm.sh 20
-          apt install libclang-20-dev -y
 
       - name: Install Rust
         run: |
