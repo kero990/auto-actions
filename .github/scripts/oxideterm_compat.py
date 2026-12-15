@@ -104,6 +104,51 @@ def rewrite_transfer_functions(root: Path) -> int:
     return changes
 
 
+# Upstream encodes RandR monitors as ((screen_index << 32) | monitor_atom)
+# in X11Display, but X11WindowState::new uses the whole display id as an X
+# screen index.  Since monitor_atom is a server-assigned atom id, it is
+# almost always larger than the number of screens, which panics during the
+# first window creation:
+#
+#     index out of bounds: the len is 1 but the index is 314
+#
+# Decode the value instead, and fall back to the main screen when it does
+# not name a real screen (e.g. display ids from a future encoding).
+SCREEN_INDEX_USE = re.compile(
+    r"\.display_id\s*\.map_or\(\s*x_main_screen_index\s*,"
+    r"\s*\|did\|\s*u64::from\(did\)\s*as\s*usize\s*\)"
+)
+SCREEN_INDEX_REPLACEMENT = """.display_id.map_or(x_main_screen_index, |did| {
+            // Display ids encode RandR monitors as
+            // ((screen_index << 32) | monitor_atom); plain ids are screen
+            // indices.  Only use values that actually name a screen.
+            let raw = u64::from(did);
+            let roots = xcb.setup().roots.len();
+            let candidate = if raw < roots as u64 { raw } else { raw >> 32 };
+            usize::try_from(candidate)
+                .ok()
+                .filter(|index| *index < roots)
+                .unwrap_or(x_main_screen_index)
+        })"""
+
+
+def fix_x11_screen_index(root: Path) -> int:
+    """Decode X11 display ids before using them as X screen indices."""
+    changes = 0
+    for source in iter_files(root, "*.rs"):
+        text = source.read_text(encoding="utf-8")
+        if "x_main_screen_index" not in text:
+            continue
+        new_text, count = SCREEN_INDEX_USE.subn(SCREEN_INDEX_REPLACEMENT, text)
+        if count:
+            source.write_text(new_text, encoding="utf-8")
+            print(f"fixed X11 screen index lookup: {source.relative_to(root)}")
+            changes += count
+
+    print(f"fixed {changes} X11 screen index lookup(s)")
+    return changes
+
+
 def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     if not (root / "Cargo.toml").is_file():
@@ -112,6 +157,7 @@ def main() -> int:
 
     strip_gstreamer_version_features(root)
     rewrite_transfer_functions(root)
+    fix_x11_screen_index(root)
     return 0
 
 
