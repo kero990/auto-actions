@@ -83,35 +83,7 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import sys
-
-          # Upstream enables gstreamer-video's v1_18 feature, which requires
-          # GStreamer >= 1.18. Debian 10 ships 1.14, and this repository must
-          # not ship artifacts built against a newer glibc than 2.28.
-          manifest = Path("Cargo.toml")
-          text = manifest.read_text()
-          old = 'gstreamer-video = { version = "0.24.5", features = ["v1_18"] }'
-          new = 'gstreamer-video = { version = "0.24.5" }'
-          if old not in text:
-              sys.exit("gstreamer-video dependency changed upstream; update this patch")
-          manifest.write_text(text.replace(old, new))
-
-          source = Path("crates/oxideterm-background-media/src/video/linux.rs")
-          text = source.read_text()
-          # GStreamer 1.14 reports these HDR transfer functions as unknown enum
-          # values: 10 = SMPTE2084, 11 = ARIB_STD_B67.
-          replacements = {
-              "VideoTransferFunction::Smpte2084": "VideoTransferFunction::__Unknown(10)",
-              "VideoTransferFunction::AribStdB67": "VideoTransferFunction::__Unknown(11)",
-          }
-          for old, new in replacements.items():
-              if text.count(old) != 1:
-                  sys.exit(f"expected exactly one {old} in {source}; update this patch")
-              text = text.replace(old, new)
-          source.write_text(text)
-          PY
+          python3 "${GITHUB_WORKSPACE:-..}/.github/scripts/oxideterm_compat.py" .
 
       - name: Build all components
         working-directory: src
@@ -119,26 +91,56 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
 
-          # Upstream now builds these three packages in a single invocation.
-          # The former oxideterm-rdp-helper / oxideterm-vnc-helper crates no
-          # longer exist; remote desktop support moved to plugins, so naming
-          # them explicitly makes Cargo fail before any compiling starts.
-          cargo build --release \
-            -p oxideterm-cli \
-            -p oxideterm-gpui-app \
-            -p oxideterm-update \
-            --bins
+          # Discover packages by binary name so that renaming/merging crates
+          # upstream does not break the build ("-p oxideterm-rdp-helper" used to
+          # fail this way).  Only the two binaries packaged into the deb are
+          # built; the portable update helper is not used on Linux.
+          PACKAGE_ARGS=$(python3 - <<'PY'
+          import json
+          import subprocess
+
+          wanted = {"oxideterm", "oxideterm-native"}
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+              )
+          )
+          packages = sorted(
+              {
+                  package["name"]
+                  for package in metadata["packages"]
+                  for target in package["targets"]
+                  if "bin" in target["kind"] and target["name"] in wanted
+              }
+          )
+          found = {
+              target["name"]
+              for package in metadata["packages"]
+              for target in package["targets"]
+              if "bin" in target["kind"] and target["name"] in wanted
+          }
+          missing = wanted - found
+          if missing:
+              raise SystemExit(f"required binaries not found upstream: {sorted(missing)}")
+          print(" ".join(f"-p {name}" for name in packages))
+          PY
+          )
+          echo "Building packages: $PACKAGE_ARGS"
+          cargo build --release $PACKAGE_ARGS --bins
 
       - name: Verify glibc baseline (<= 2.28)
         working-directory: src
         run: |
           set -euo pipefail
-          max=$(for binary in \
-              target/release/oxideterm \
-              target/release/oxideterm-native \
-              target/release/oxideterm-update-helper; do
+          mapfile -t binaries < <(find target/release -maxdepth 1 -type f -perm -u+x)
+          if [ "${#binaries[@]}" -eq 0 ]; then
+            echo "::error::no release binaries found"
+            exit 1
+          fi
+          max=$(for binary in "${binaries[@]}"; do
             objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' || true
           done | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          echo "Checked binaries: ${binaries[*]}"
           echo "Maximum required GLIBC symbol: ${max:-none}"
           if [ "$(printf '%s\n2.28\n' "$max" | sort -V | tail -1)" != "2.28" ]; then
             echo "::error::artifact requires GLIBC_$max, which exceeds the 2.28 baseline"
@@ -171,11 +173,19 @@ jobs:
           # Bundled CLI companion. The app resolves it from
           # resources/cli-bin/<target>/ and installs it on demand from Settings;
           # no /usr/bin symlink is shipped.
-          cp "$SRC/target/release/oxideterm" \
-             "$RES_DIR/cli-bin/$RUST_TARGET/oxideterm"
+          if [ -f "$SRC/target/release/oxideterm" ]; then
+            cp "$SRC/target/release/oxideterm" \
+               "$RES_DIR/cli-bin/$RUST_TARGET/oxideterm"
+          else
+            echo "::warning::upstream no longer builds an oxideterm CLI binary"
+          fi
 
           # Runtime icon resources are looked up next to the executable.
-          cp -r "$SRC/crates/oxideterm-gpui-app/resources/icons" "$RES_DIR/icons"
+          if [ -d "$SRC/crates/oxideterm-gpui-app/resources/icons" ]; then
+            cp -r "$SRC/crates/oxideterm-gpui-app/resources/icons" "$RES_DIR/icons"
+          else
+            echo "::warning::upstream no longer ships resources/icons"
+          fi
 
           if [ -f "$RES_DIR/icons/icon.png" ]; then
             cp "$RES_DIR/icons/icon.png" "$APPID_DIR/entries/icons/hicolor/256x256/apps/$PKG_NAME.png"
@@ -236,7 +246,9 @@ jobs:
           chmod 644 "$APPID_DIR/info"
           chmod 644 "$APPID_DIR/entries/applications/$PKG_NAME.desktop"
           chmod +x "$APPID_DIR/files/oxideterm-native"
-          chmod +x "$RES_DIR/cli-bin/$RUST_TARGET/oxideterm"
+          if [ -f "$RES_DIR/cli-bin/$RUST_TARGET/oxideterm" ]; then
+            chmod +x "$RES_DIR/cli-bin/$RUST_TARGET/oxideterm"
+          fi
 
           # Replace placeholders
           VERSION=$(curl -s https://api.github.com/repos/AnalyseDeCircuit/oxideterm/releases/latest | grep '"tag_name"' | head -1 | cut -d'"' -f4)
